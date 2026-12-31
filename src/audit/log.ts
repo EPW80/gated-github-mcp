@@ -1,7 +1,8 @@
-import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { canonicalize, GENESIS_HASH, hashEntry, type AuditEntry } from "./chain.js";
 import type { Redactor } from "./redact.js";
+import { syncPath } from "./sync.js";
 import { verifyLog } from "./verify.js";
 
 export class AuditError extends Error {}
@@ -73,7 +74,15 @@ export class AuditLog {
       log.prev = result.entries > 0 ? result.head : GENESIS_HASH;
       const st = statSync(path);
       log.size = st.size;
-      if (st.mode & 0o077) warn(`audit log ${path} is readable or writable by other users`);
+      if (st.mode & 0o077) {
+        warn(`audit log ${path} is readable or writable by other users`);
+        try {
+          chmodSync(path, 0o600);
+        } catch {
+          throw new AuditError(`Cannot restrict permissions on audit log ${path}`);
+        }
+      }
+      log.closeInterruptedIntent();
     }
 
     log.write("start", {
@@ -93,6 +102,24 @@ export class AuditLog {
 
   record(input: RecordInput): void {
     this.write(input.event ?? "call", input);
+  }
+
+  /**
+   * A crash after the write-ahead intent and before the outcome leaves the GitHub
+   * result unknown. Close that intent so the chain records the interruption.
+   */
+  private closeInterruptedIntent(): void {
+    if (this.seq === 0) return;
+    const lines = readFileSync(this.path, "utf8").trim().split("\n");
+    const last = JSON.parse(lines[lines.length - 1]!) as AuditEntry;
+    if (last.event !== "intent") return;
+    this.write("call", {
+      tool: last.tool,
+      args: last.args,
+      decision: last.decision,
+      result: { status: "error", detail: "interrupted before GitHub outcome was recorded" },
+      durationMs: 0,
+    });
   }
 
   private write(event: AuditEntry["event"], input: RecordInput): void {
@@ -115,11 +142,14 @@ export class AuditLog {
     };
     const entry: AuditEntry = { ...body, hash: hashEntry(body) };
     const line = `${canonicalize(entry)}\n`;
+    const created = !existsSync(this.path);
     try {
-      if (existsSync(this.path) && statSync(this.path).size !== this.size) {
+      if (!created && statSync(this.path).size !== this.size) {
         throw new Error("log changed outside this process");
       }
       appendFileSync(this.path, line, { mode: 0o600 });
+      syncPath(this.path);
+      if (created) syncPath(dirname(this.path));
     } catch {
       this.failed = true;
       throw new AuditError("Audit log write failed");

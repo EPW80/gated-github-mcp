@@ -32,7 +32,12 @@ export function decide(policy: Policy, name: string, rawArgs: unknown): Decision
     if (mode === "deny") return deny("tool_denied", `${name} is set to deny`);
 
     const parsed = def.inputSchema.safeParse(rawArgs ?? {});
-    if (!parsed.success) return deny("invalid_arguments", `invalid arguments for ${name}`);
+    if (!parsed.success) {
+      const detail = parsed.error.issues
+        .map((issue) => `${issue.path.length ? issue.path.join(".") : "arguments"}: ${issue.message}`)
+        .join("; ");
+      return deny("invalid_arguments", `invalid arguments for ${name}: ${detail}`);
+    }
     const args = parsed.data as Record<string, unknown>;
 
     const slug = `${String(args.owner)}/${String(args.repo)}`.toLowerCase();
