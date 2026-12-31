@@ -127,9 +127,9 @@ try {
     const r = await call(client, "list_issues", { owner, repo, state: "open", per_page: 10 });
     if (r.isError) fail("list_issues", text(r));
     else {
-      const issues = JSON.parse(text(r)) as unknown[];
-      if (!Array.isArray(issues) || issues.length === 0) fail("list_issues", "expected at least one open issue");
-      else ok(`list_issues (${issues.length} open)`);
+      const body = JSON.parse(text(r)) as { issues?: unknown[]; truncated?: boolean };
+      if (!Array.isArray(body.issues) || body.issues.length === 0) fail("list_issues", "expected at least one open issue");
+      else ok(`list_issues (${body.issues.length} open${body.truncated ? ", truncated" : ""})`);
     }
   }
 
@@ -138,7 +138,7 @@ try {
     const r = await call(client, "get_ci_status", { owner, repo, ref });
     if (r.isError) fail("get_ci_status", text(r));
     else {
-      const s = JSON.parse(text(r)) as { combined_state?: string; check_runs?: unknown[] };
+      const s = JSON.parse(text(r)) as { combined_state?: string; check_runs?: unknown[]; truncated?: boolean };
       if (typeof s.combined_state !== "string" || !Array.isArray(s.check_runs)) fail("get_ci_status", `unexpected body: ${text(r).slice(0, 200)}`);
       else ok(`get_ci_status (${ref}: ${s.combined_state}, ${s.check_runs.length} check runs)`);
     }

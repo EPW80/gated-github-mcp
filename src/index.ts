@@ -6,6 +6,13 @@ import { createGitHubClient, type GitHubClient } from "./github/client.js";
 import { loadPolicy } from "./policy/load.js";
 import { createServer } from "./server.js";
 import { initTelemetry } from "./telemetry.js";
+import { activeCallCount, stopAcceptingCalls } from "./tools/execute.js";
+
+// Fail closed: required configuration must be present before the server serves.
+if (!process.env.GITHUB_TOKEN?.trim()) {
+  console.error("fatal: GITHUB_TOKEN is not set");
+  process.exit(1);
+}
 
 // Fail closed: any policy problem aborts startup.
 let policy;
@@ -32,3 +39,16 @@ const server = createServer({ policy, audit, redactor, getGitHub, tracer: initTe
 await server.connect(new StdioServerTransport());
 // stdout carries the MCP protocol; diagnostics go to stderr only.
 console.error(`gated-github-mcp running on stdio (policy ${policy.hash.slice(0, 12)})`);
+
+const shutdown = () => {
+  stopAcceptingCalls();
+  const started = Date.now();
+  const timer = setInterval(() => {
+    if (activeCallCount() === 0 || Date.now() - started > 5_000) {
+      clearInterval(timer);
+      process.exit(activeCallCount() === 0 ? 0 : 1);
+    }
+  }, 20);
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
