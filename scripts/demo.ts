@@ -1,6 +1,7 @@
 // Reproducible demo: starts the built server over stdio with a throwaway policy
 // and log, asks it to dry-run a PR and to merge one, then prints the merge's
-// audit entry and verifies the log. No GitHub token needed.
+// audit entry and verifies the log. The token is required at startup and is not
+// sent to GitHub: the PR is a dry run and the merge is denied by policy.
 // Run: npm run build && npx tsx scripts/demo.ts
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,7 +32,12 @@ await client.connect(
   new StdioClientTransport({
     command: "node",
     args: ["dist/index.js"],
-    env: { PATH: process.env.PATH ?? "", POLICY_PATH: policyPath, AUDIT_LOG_PATH: logPath },
+    env: {
+      PATH: process.env.PATH ?? "",
+      GITHUB_TOKEN: "demo-token-not-used",
+      POLICY_PATH: policyPath,
+      AUDIT_LOG_PATH: logPath,
+    },
     stderr: "ignore",
   }),
 );

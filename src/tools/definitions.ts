@@ -43,6 +43,27 @@ export const repoSchema = z
   .describe("Repository name");
 const repoRef = { owner: ownerSchema, repo: repoSchema };
 const number = (what: string) => z.number().int().positive().describe(what);
+const PAGE_SIZE = 50;
+const MAX_PAGES = 5;
+
+const mapIssue = (i: {
+  number: number;
+  title: string;
+  state: string;
+  user: { login: string } | null;
+  labels: Array<string | { name?: string }>;
+  comments: number;
+  html_url: string;
+}) => ({
+  number: i.number,
+  title: i.title,
+  state: i.state,
+  author: i.user?.login ?? null,
+  labels: i.labels.map((l) => (typeof l === "string" ? l : l.name)),
+  comments: i.comments,
+  url: i.html_url,
+});
+
 const gitRef = z
   .string()
   .min(1)
@@ -58,7 +79,7 @@ const gitRef = z
 export const tools: readonly AnyToolDefinition[] = [
   defineTool({
     name: "list_issues",
-    description: "List issues (not pull requests) in a repository.",
+    description: "List issues (not pull requests) in a repository. Returns { issues, truncated }; truncated is true when the page cap is reached first.",
     kind: "read",
     inputSchema: z.strictObject({
       ...repoRef,
@@ -66,28 +87,30 @@ export const tools: readonly AnyToolDefinition[] = [
       per_page: z.number().int().min(1).max(50).default(20),
     }),
     async handler(gh, { owner, repo, state, per_page }) {
-      const { data } = await gh.rest.issues.listForRepo({ owner, repo, state, per_page });
-      return data
-        .filter((i) => !i.pull_request)
-        .map((i) => ({
-          number: i.number,
-          title: i.title,
-          state: i.state,
-          author: i.user?.login ?? null,
-          labels: i.labels.map((l) => (typeof l === "string" ? l : l.name)),
-          comments: i.comments,
-          url: i.html_url,
-        }));
+      const issues = [];
+      let truncated = false;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const { data } = await gh.rest.issues.listForRepo({ owner, repo, state, per_page: PAGE_SIZE, page });
+        for (const item of data) {
+          if (item.pull_request) continue;
+          issues.push(mapIssue(item));
+          if (issues.length >= per_page) return { issues, truncated: false };
+        }
+        if (data.length < PAGE_SIZE) return { issues, truncated: false };
+        if (page === MAX_PAGES) truncated = true;
+      }
+      return { issues: issues.slice(0, per_page), truncated };
     },
   }),
 
   defineTool({
     name: "get_issue",
-    description: "Get a single issue by number, including its body.",
+    description: "Get a single issue by number, including its body. Pull requests are rejected.",
     kind: "read",
     inputSchema: z.strictObject({ ...repoRef, issue_number: number("Issue number") }),
     async handler(gh, { owner, repo, issue_number }) {
       const { data: i } = await gh.rest.issues.get({ owner, repo, issue_number });
+      if (i.pull_request) throw new Error(`#${issue_number} is a pull request, not an issue`);
       return {
         number: i.number,
         title: i.title,
@@ -146,24 +169,29 @@ export const tools: readonly AnyToolDefinition[] = [
 
   defineTool({
     name: "get_ci_status",
-    description: "Get combined commit status and check runs for a branch, tag or SHA.",
+    description: "Get combined commit status and check runs for a branch, tag or SHA. Returns truncated when check runs exceed the page cap.",
     kind: "read",
     inputSchema: z.strictObject({ ...repoRef, ref: gitRef.describe("Branch, tag or commit SHA") }),
     async handler(gh, { owner, repo, ref }) {
-      const [status, checks] = await Promise.all([
-        gh.rest.repos.getCombinedStatusForRef({ owner, repo, ref }),
-        gh.rest.checks.listForRef({ owner, repo, ref, per_page: 50 }),
-      ]);
+      const status = await gh.rest.repos.getCombinedStatusForRef({ owner, repo, ref });
+      const check_runs = [];
+      let truncated = false;
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const checks = await gh.rest.checks.listForRef({ owner, repo, ref, per_page: PAGE_SIZE, page });
+        for (const c of checks.data.check_runs) {
+          check_runs.push({ name: c.name, status: c.status, conclusion: c.conclusion });
+        }
+        const total = checks.data.total_count ?? check_runs.length;
+        if (check_runs.length >= total || checks.data.check_runs.length < PAGE_SIZE) break;
+        if (page === MAX_PAGES) truncated = check_runs.length < total;
+      }
       return {
         ref,
         sha: status.data.sha,
         combined_state: status.data.state,
         statuses: status.data.statuses.map((s) => ({ context: s.context, state: s.state })),
-        check_runs: checks.data.check_runs.map((c) => ({
-          name: c.name,
-          status: c.status,
-          conclusion: c.conclusion,
-        })),
+        check_runs,
+        truncated,
       };
     },
   }),

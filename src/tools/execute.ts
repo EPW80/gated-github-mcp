@@ -32,14 +32,33 @@ interface Outcome {
  * "allow" decision reaches a handler. Every outcome is written to the audit log,
  * and allowed writes are also logged *before* GitHub is called.
  */
+let accepting = true;
+let active = 0;
+
+/** Stop new tool calls during shutdown. In-flight calls still finish and are logged. */
+export function stopAcceptingCalls(): void {
+  accepting = false;
+}
+
+export function activeCallCount(): number {
+  return active;
+}
+
 export async function execute(deps: ExecuteDeps, name: string, rawArgs: unknown): Promise<CallToolResult> {
   const span = safely(() => startSpan(deps, name));
   const outcome: Outcome = {};
   let result: CallToolResult | undefined;
+  active += 1;
   try {
+    if (!accepting) {
+      outcome.status = "refused";
+      result = errorResult("Server is shutting down: call refused");
+      return result;
+    }
     result = await executeCall(deps, name, rawArgs, outcome);
     return result;
   } finally {
+    active -= 1;
     if (span) safely(() => endSpan(span, deps, outcome, result));
   }
 }
@@ -174,10 +193,55 @@ const errorResult = (message: string): CallToolResult => ({ isError: true, conte
  * never serialize the error object itself.
  */
 export function describeError(err: unknown): string {
+  if (isTimeout(err)) return "GitHub request timed out";
   if (err && typeof err === "object") {
     const status = "status" in err && typeof err.status === "number" ? err.status : undefined;
+    const rate = rateLimitMessage(err, status);
+    if (rate) return rate;
     const message = err instanceof Error ? err.message : "Unknown error";
+    if (isTimeout(err) || /timeout/i.test(message)) return "GitHub request timed out";
     return status ? `GitHub API error ${status}: ${message}` : message;
   }
   return "Unknown error";
+}
+
+function isTimeout(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = "name" in err ? String(err.name) : "";
+  const code = "code" in err ? String(err.code) : "";
+  const message = err instanceof Error ? err.message : "";
+  const cause = "cause" in err ? err.cause : undefined;
+  return (
+    name === "AbortError" ||
+    code === "ETIMEDOUT" ||
+    code === "ABORT_ERR" ||
+    /timed? ?out/i.test(message) ||
+    (cause !== undefined && cause !== err && isTimeout(cause))
+  );
+}
+
+function rateLimitMessage(err: object, status: number | undefined): string | undefined {
+  if (status !== 403 && status !== 429) return undefined;
+  const headers = responseHeaders(err);
+  const remaining = headers["x-ratelimit-remaining"];
+  const retryAfter = headers["retry-after"];
+  if (status === 403 && remaining !== "0" && retryAfter === undefined) return undefined;
+  const reset = headers["x-ratelimit-reset"];
+  const when = retryAfter
+    ? `retry after ${retryAfter}s`
+    : reset
+      ? `resets at ${reset}`
+      : undefined;
+  return when ? `GitHub rate limit exceeded: ${when}` : "GitHub rate limit exceeded";
+}
+
+function responseHeaders(err: object): Record<string, string> {
+  if (!("response" in err) || !err.response || typeof err.response !== "object") return {};
+  const headers = "headers" in err.response ? err.response.headers : undefined;
+  if (!headers || typeof headers !== "object") return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (typeof value === "string" || typeof value === "number") out[key.toLowerCase()] = String(value);
+  }
+  return out;
 }

@@ -13,7 +13,7 @@ Giving an agent a GitHub token is all-or-nothing: whatever the token can do, the
 - **Policy, deny by default.** Each tool is `allow`, `deny` or `dry_run`, and only allowlisted repos can be touched. Anything not explicitly allowed is refused.
 - **One choke point.** Every tool call, including unknown tool names and malformed arguments, goes through a single `execute()` function that decides, runs and logs. Tests enforce that nothing else calls GitHub.
 - **Audit log you can verify.** Append-only JSONL, each entry linked to the previous one by SHA-256. Editing, deleting or reordering any entry is detected by `verify-log`.
-- **Fails closed.** A missing or invalid policy, an unreadable or tampered log, or a failed log write stops the server or refuses the call. It never proceeds unrecorded.
+- **Fails closed.** A missing `GITHUB_TOKEN`, a missing or invalid policy, an unreadable or tampered log, or a failed log write stops the server or refuses the call. It never proceeds unrecorded.
 
 The tool set is intentionally small:
 
@@ -26,21 +26,25 @@ The tool set is intentionally small:
 
 ## Status
 
-*Last updated 2026-11-10.* Feature-complete for its planned scope; live end-to-end testing against GitHub is still to do.
+*Last updated 2026-12-30.* The server fails closed, records durable audit entries, and bounds GitHub calls. Live end-to-end testing against GitHub is still to do.
 
 **Done and verified**
-- Six tools behind a single policy wrapper, with deny by default and `dry_run` for write tools.
-- Hash-chained JSONL audit log with secret redaction, write-ahead entries for allowed writes, and fail-closed behavior on any log problem.
+- Six tools behind a single policy wrapper, with deny by default and `dry_run` for write tools. `list_issues` pages past pull requests and returns `{ issues, truncated }`. `get_issue` rejects a pull request. `get_ci_status` pages check runs and sets `truncated` at the page cap.
+- Invalid arguments name the Zod path and message.
+- Hash-chained JSONL audit log with secret redaction, write-ahead entries for allowed writes, `fsync` after each append, mode `600` on existing logs, and fail-closed behavior on any log problem. A restart after an unfinished write records `interrupted before GitHub outcome was recorded`.
+- Startup refuses to serve when `GITHUB_TOKEN` is missing. `SIGINT` and `SIGTERM` stop new calls and exit.
+- GitHub requests time out after 15 seconds. Rate-limit responses (`403` with remaining `0`, and `429`) are reported without echoing response headers.
 - `verify-log` command, checked against a real log (passes) and edited copies (fails at the edited line).
-- 86 Vitest tests passing with Octokit mocked. They include a regression test for each security-review finding, plus structural tests that keep all GitHub calls inside `execute()`.
+- 100 Vitest tests passing with Octokit mocked. They include a regression test for each security-review finding, plus structural tests that keep all GitHub calls inside `execute()`.
+- GitHub Actions runs lint, tests, the build, and the token-free demo on Node 20.
 - Adversarial security review completed; 9 of 10 findings fixed in code. The tenth, an agent reaching around the server, is covered in the [threat model](#threat-model).
 - Opt-in OpenTelemetry span per call.
-- Lint clean, and `npm audit` reports no vulnerabilities in runtime dependencies.
+- Lint clean, and `npm audit` reports no vulnerabilities.
 
 **Not yet verified**
-- **Against the real GitHub API.** Testing so far used mocks plus a fake token, so no request has reached a real repo. Next step: list issues, comment and dry-run a PR on a sandbox repo, then attempt a merge, from Claude Code.
-- **The Claude Code setup in this README:** the `claude mcp add` command and the example permission deny rules have not been run.
-- **That a token without *Contents: write* cannot merge.** This is the expected behavior of fine-grained token permissions, but it hasn't been checked against GitHub.
+- **Against the real GitHub API.** This environment has no sandbox token, so `npm run e2e:live` was not run. Testing so far used mocks plus a fake token.
+- **The Claude Code setup in this README:** `claude` is not installed here, so the `claude mcp add` command and the example permission deny rules have not been run.
+- **That a token without *Contents: write* cannot merge.** The live script can probe this with `E2E_MERGE_PROBE_PR`, but that probe needs a sandbox token.
 - **The screenshot** comes from `scripts/demo.ts`, not a Claude Code session.
 
 ## Setup
@@ -93,13 +97,13 @@ tools:                      # allow | deny | dry_run; unlisted tools are denied
 
 A copy is in [`policy.example.yaml`](policy.example.yaml).
 
-**At startup**, any of these stop the server with an error: `POLICY_PATH` unset, file missing or unreadable, invalid YAML, duplicate keys, wrong `version`, unknown keys, an unknown tool name (so a typo can't silently deny a tool you meant to allow), `dry_run` on a read tool, or a malformed repo entry. The policy is loaded once, so changes need a restart, and every log entry carries the policy's SHA-256.
+**At startup**, any of these stop the server with an error: `GITHUB_TOKEN` unset or blank, `POLICY_PATH` unset, file missing or unreadable, invalid YAML, duplicate keys, wrong `version`, unknown keys, an unknown tool name (so a typo can't silently deny a tool you meant to allow), `dry_run` on a read tool, or a malformed repo entry. The policy is loaded once, so changes need a restart, and every log entry carries the policy's SHA-256. An existing log that other users can read or write is changed to mode `600` before the server starts. If the last entry is an unfinished write intent, the restart records that the GitHub outcome was not saved.
 
 **For each call**, the first matching rule wins:
 
 1. Unknown tool → deny (`unknown_tool`)
 2. Tool not in the policy, or set to `deny` → deny (`tool_not_in_policy` / `tool_denied`), before arguments are even parsed
-3. Arguments fail the tool's strict schema → deny (`invalid_arguments`)
+3. Arguments fail the tool's strict schema → deny (`invalid_arguments`), with the field path and the validation message
 4. `owner/repo` not on the allowlist → deny (`repo_not_allowed`)
 5. `dry_run` → return the exact request that *would* be sent; GitHub is not called
 6. `allow` → call GitHub
@@ -140,7 +144,7 @@ FAIL  audit.jsonl
 
 It detects edited, deleted, reordered, duplicated and reformatted entries. The server also verifies the whole log at startup and refuses to start on a tampered one.
 
-Each entry records the timestamp, event (`start`, `intent` or `call`), tool, arguments (secrets redacted), policy hash, decision and reason, result or error, duration, and the previous entry's hash. Allowed **write** calls get an `intent` entry *before* GitHub is called; if that can't be written, the call is refused.
+Each entry records the timestamp, event (`start`, `intent` or `call`), tool, arguments (secrets redacted), policy hash, decision and reason, result or error, duration, and the previous entry's hash. Allowed **write** calls get an `intent` entry *before* GitHub is called; if that can't be written, the call is refused. Each append is flushed with `fsync`. If the process stops after the intent and before the outcome, the next start appends a call error saying the GitHub outcome was not recorded.
 
 ## Tracing (OpenTelemetry)
 
@@ -163,6 +167,7 @@ The agent is assumed to be capable and possibly misdirected (prompt injection fr
 **What the server enforces**
 - Only allowlisted repos, only allowed tools, only well-formed arguments. Strict schemas reject extra fields, cross-repo PR heads (`other:branch`) and git refs that would rewrite the request path (`..`).
 - Denied and dry-run calls never construct a GitHub client.
+- GitHub calls time out after 15 seconds. Rate-limit errors name the retry or reset time and do not include response headers.
 - Secrets are redacted from the log and from error text returned to the agent: the configured token by exact value, common credential formats by pattern, and any value under a key like `token` or `password`.
 - Nothing is written to stdout except the MCP protocol: diagnostics go to stderr, and a lint rule bans `console.log`.
 
@@ -208,15 +213,17 @@ npm run lint
 npx tsx scripts/demo.ts
 ```
 
-Live API check (issue #2). Needs a fine-grained `GITHUB_TOKEN` scoped to the sandbox repo (no *Contents: write*), then:
+Live API check (issue #2), against a **sandbox** repo, since it posts a real comment there. It needs a fine-grained `GITHUB_TOKEN` scoped to that repo (no *Contents: write*), and the repo and issue to use:
 
 ```bash
-npm run build && npm run e2e:live
+npm run build && E2E_OWNER=you E2E_REPO=sandbox E2E_ISSUE=1 npm run e2e:live
 ```
 
-Optional: `E2E_OWNER`, `E2E_REPO`, `E2E_ISSUE`, `E2E_PR`. The script drives the built server over stdio the same way a client would: list issues, comment, dry-run a PR, deny merge, reject an off-allowlist repo, verify the audit log (and a tampered copy), and confirm the token still cannot merge when policy temporarily allows it.
+It drives the built server over stdio the way a client would. It lists issues, reads CI status, comments and reads the comment back, dry-runs a PR, checks that a merge and an off-allowlist repo are denied, then verifies the audit log and confirms an edited copy fails. Optional `E2E_REF` sets the ref for the CI check (default `main`).
 
-The test suite (Vitest, Octokit mocked) covers the policy decisions, fail-closed loading, dry-run making no API calls, error and secret handling, log tampering, and a regression test for each finding from the security review. Two structural tests fail if anything other than `src/tools/execute.ts` calls a tool handler, or anything other than the GitHub client and tool definitions imports Octokit.
+To also confirm the token itself can't merge, set `E2E_MERGE_PROBE_PR` to an open, non-draft PR whose base is a throwaway branch. The script refuses a PR into the default branch. It temporarily allows `merge_pull_request` and passes only if GitHub answers 403.
+
+The test suite (Vitest, Octokit mocked) covers the policy decisions, fail-closed loading, dry-run making no API calls, error and secret handling, log tampering, pagination, and a regression test for each finding from the security review. Two structural tests fail if anything other than `src/tools/execute.ts` calls a tool handler, or anything other than the GitHub client and tool definitions imports Octokit. GitHub Actions runs the same lint, test, build, and demo steps.
 
 ```
 src/
@@ -225,12 +232,14 @@ src/
   tools/execute.ts    the single path: decide → (intent) → run → log
   tools/definitions.ts  the six tools: Zod schema, handler, dry-run plan
   policy/             load.ts (fail-closed loader), decide.ts (pure rules)
-  audit/              chain.ts, log.ts, redact.ts, verify.ts
+  audit/              chain.ts, log.ts, redact.ts, sync.ts, verify.ts
   telemetry.ts        opt-in span per call, stderr exporter
   cli/verify-log.ts
 ```
 
 **Design note:** the server uses the MCP SDK's low-level `Server` class, not `McpServer.registerTool`. `McpServer` validates arguments and rejects unknown tools *before* any tool callback runs, so those calls would bypass the policy check and never be logged.
+
+Licensed under the [MIT License](LICENSE).
 
 ## Next
 
